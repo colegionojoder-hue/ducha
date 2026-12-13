@@ -9,7 +9,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.KeyEvent
@@ -24,17 +27,36 @@ import kotlin.concurrent.thread
 
 class VoiceService : Service(), RecognitionListener {
 
+    private enum class Cmd(val label: String) {
+        NEXT("Siguiente"),
+        PREVIOUS("Anterior"),
+        REPEAT("Repetir"),
+        PAUSE("Pausa"),
+        PLAY("Continuar"),
+        VOL_UP("Volumen arriba"),
+        VOL_DOWN("Volumen abajo")
+    }
+
     companion object {
         @Volatile
         var running = false
+
+        @Volatile
+        var status = ""
+
+        @Volatile
+        var onStatus: ((String) -> Unit)? = null
+
         private const val CHANNEL = "modo_ducha"
         private const val NOTIF_ID = 1
         private const val GRAMMAR =
-            """["celular","siguiente","anterior","pausa","pausar","continuar","reproducir","volumen","arriba","abajo","sube","baja","subir","bajar","[unk]"]"""
+            """["celular","siguiente","anterior","repetir","repite","pausa","continuar","reproducir","volumen","arriba","abajo","sube","baja","subir","bajar","[unk]"]"""
     }
 
     private var speech: SpeechService? = null
     private var model: Model? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val handler = Handler(Looper.getMainLooper())
     private lateinit var audio: AudioManager
     private lateinit var nm: NotificationManager
     private var lastAction = 0L
@@ -42,11 +64,17 @@ class VoiceService : Service(), RecognitionListener {
     override fun onCreate() {
         super.onCreate()
         running = true
+        status = "Cargando voz…"
         audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Modo Ducha", NotificationManager.IMPORTANCE_LOW)
         )
+        // Mantiene la CPU despierta para seguir escuchando con la pantalla apagada
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ducha:voz").apply {
+            acquire(6 * 60 * 60 * 1000L)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -81,7 +109,7 @@ class VoiceService : Service(), RecognitionListener {
                 model = m
                 speech = s
                 s.startListening(this)
-                update("Escuchando… di «celular» + comando")
+                update("Di «celular» y un comando")
             } catch (e: Exception) {
                 update("Error: ${e.message}")
             }
@@ -103,34 +131,52 @@ class VoiceService : Service(), RecognitionListener {
         }
     }
 
-    private fun handle(hypothesis: String?) {
+    private fun parse(after: String): Cmd? = when {
+        "siguiente" in after -> Cmd.NEXT
+        "anterior" in after -> Cmd.PREVIOUS
+        "repetir" in after || "repite" in after -> Cmd.REPEAT
+        "pausa" in after -> Cmd.PAUSE
+        "continuar" in after || "reproducir" in after -> Cmd.PLAY
+        "arriba" in after || "sube" in after || "subir" in after -> Cmd.VOL_UP
+        "abajo" in after || "baja" in after || "bajar" in after -> Cmd.VOL_DOWN
+        else -> null
+    }
+
+    // Se llama con resultados parciales y finales: reacciona apenas entiende el comando
+    private fun handle(hypothesis: String?, field: String) {
         val text = try {
-            JSONObject(hypothesis ?: return).optString("text")
+            JSONObject(hypothesis ?: return).optString(field)
         } catch (e: Exception) {
             return
         }
         if (!text.contains("celular")) return
-        val after = text.substringAfter("celular")
+        val cmd = parse(text.substringAfter("celular")) ?: return
         val now = System.currentTimeMillis()
-        if (now - lastAction < 1500) return
+        if (now - lastAction < 1800) return
+        lastAction = now
 
-        val label: String? = when {
-            "siguiente" in after -> { key(KeyEvent.KEYCODE_MEDIA_NEXT); "Siguiente" }
-            "anterior" in after -> { key(KeyEvent.KEYCODE_MEDIA_PREVIOUS); "Anterior" }
-            "pausa" in after -> { key(KeyEvent.KEYCODE_MEDIA_PAUSE); "Pausa" }
-            "continuar" in after || "reproducir" in after -> { key(KeyEvent.KEYCODE_MEDIA_PLAY); "Continuar" }
-            "arriba" in after || "sube" in after || "subir" in after -> { volume(AudioManager.ADJUST_RAISE); "Volumen arriba" }
-            "abajo" in after || "baja" in after || "bajar" in after -> { volume(AudioManager.ADJUST_LOWER); "Volumen abajo" }
-            else -> null
-        }
-        if (label != null) {
-            lastAction = now
-            buzz()
-            update("Último comando: $label")
+        execute(cmd)
+        buzz()
+        update("✓ ${cmd.label}")
+        speech?.reset()
+    }
+
+    private fun execute(cmd: Cmd) {
+        when (cmd) {
+            Cmd.NEXT -> sendKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+            Cmd.PREVIOUS -> {
+                sendKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                handler.postDelayed({ sendKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) }, 300)
+            }
+            Cmd.REPEAT -> sendKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            Cmd.PAUSE -> sendKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
+            Cmd.PLAY -> sendKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+            Cmd.VOL_UP -> volume(AudioManager.ADJUST_RAISE)
+            Cmd.VOL_DOWN -> volume(AudioManager.ADJUST_LOWER)
         }
     }
 
-    private fun key(code: Int) {
+    private fun sendKey(code: Int) {
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
     }
@@ -156,22 +202,28 @@ class VoiceService : Service(), RecognitionListener {
             .build()
 
     private fun update(text: String) {
+        if (!running) return
+        status = text
+        onStatus?.invoke(text)
         nm.notify(NOTIF_ID, buildNotification(text))
     }
 
-    override fun onResult(hypothesis: String?) = handle(hypothesis)
-    override fun onFinalResult(hypothesis: String?) = handle(hypothesis)
-    override fun onPartialResult(hypothesis: String?) {}
+    override fun onResult(hypothesis: String?) = handle(hypothesis, "text")
+    override fun onFinalResult(hypothesis: String?) = handle(hypothesis, "text")
+    override fun onPartialResult(hypothesis: String?) = handle(hypothesis, "partial")
     override fun onError(exception: Exception?) { update("Error: ${exception?.message}") }
     override fun onTimeout() {}
 
     override fun onDestroy() {
         running = false
+        handler.removeCallbacksAndMessages(null)
         speech?.stop()
         speech?.shutdown()
         model?.close()
         speech = null
         model = null
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
         super.onDestroy()
     }
 
