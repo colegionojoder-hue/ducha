@@ -7,7 +7,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -19,13 +24,11 @@ import android.view.KeyEvent
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
 import java.io.File
 import java.io.FileNotFoundException
 import kotlin.concurrent.thread
 
-class VoiceService : Service(), RecognitionListener {
+class VoiceService : Service() {
 
     private enum class Cmd(val label: String) {
         NEXT("Siguiente"),
@@ -49,12 +52,20 @@ class VoiceService : Service(), RecognitionListener {
 
         private const val CHANNEL = "modo_ducha"
         private const val NOTIF_ID = 1
+        private const val RATE = 16000
         private const val GRAMMAR =
             """["celular","siguiente","anterior","repetir","repite","pausa","continuar","reproducir","volumen","arriba","abajo","sube","baja","subir","bajar","[unk]"]"""
     }
 
-    private var speech: SpeechService? = null
+    private var started = false
+    @Volatile
+    private var listening = false
     private var model: Model? = null
+    private var recognizer: Recognizer? = null
+    private var recorder: AudioRecord? = null
+    private var recordThread: Thread? = null
+    private var echo: AcousticEchoCanceler? = null
+    private var noise: NoiseSuppressor? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var audio: AudioManager
@@ -70,7 +81,6 @@ class VoiceService : Service(), RecognitionListener {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Modo Ducha", NotificationManager.IMPORTANCE_LOW)
         )
-        // Mantiene la CPU despierta para seguir escuchando con la pantalla apagada
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ducha:voz").apply {
             acquire(6 * 60 * 60 * 1000L)
@@ -84,7 +94,10 @@ class VoiceService : Service(), RecognitionListener {
         } else {
             startForeground(NOTIF_ID, n)
         }
-        if (speech == null) loadAndListen()
+        if (!started) {
+            started = true
+            loadAndListen()
+        }
         return START_STICKY
     }
 
@@ -99,17 +112,62 @@ class VoiceService : Service(), RecognitionListener {
                     done.writeText("ok")
                 }
                 val m = Model(dir.absolutePath)
-                val rec = Recognizer(m, 16000f, GRAMMAR)
-                val s = SpeechService(rec, 16000f)
+                val rec = Recognizer(m, RATE.toFloat(), GRAMMAR)
                 if (!running) {
-                    s.shutdown()
+                    rec.close()
                     m.close()
                     return@thread
                 }
                 model = m
-                speech = s
-                s.startListening(this)
+                recognizer = rec
+                listening = true
+                startRecording(rec)
                 update("Di «celular» y un comando")
+            } catch (e: Exception) {
+                update("Error: ${e.message}")
+            }
+        }
+    }
+
+    private fun createRecorder(source: Int, size: Int) = AudioRecord(
+        source, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size
+    )
+
+    // Micrófono en modo "comunicación": el sistema aplica cancelación de eco y reducción de ruido,
+    // lo que ayuda a separar tu voz de la música que suena en el mismo celular.
+    private fun startRecording(rec: Recognizer) {
+        val minBuf = AudioRecord.getMinBufferSize(
+            RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        val size = maxOf(minBuf, RATE) * 2
+        var r = createRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, size)
+        if (r.state != AudioRecord.STATE_INITIALIZED) {
+            r.release()
+            r = createRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, size)
+        }
+        val session = r.audioSessionId
+        if (AcousticEchoCanceler.isAvailable()) {
+            echo = AcousticEchoCanceler.create(session)?.also { it.enabled = true }
+        }
+        if (NoiseSuppressor.isAvailable()) {
+            noise = NoiseSuppressor.create(session)?.also { it.enabled = true }
+        }
+        r.startRecording()
+        recorder = r
+        val input = r
+        recordThread = thread(name = "voz") {
+            val buf = ShortArray(1600)
+            try {
+                while (listening) {
+                    val n = input.read(buf, 0, buf.size)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    if (rec.acceptWaveForm(buf, n)) {
+                        handle(rec.result, "text")
+                    } else {
+                        handle(rec.partialResult, "partial")
+                    }
+                }
             } catch (e: Exception) {
                 update("Error: ${e.message}")
             }
@@ -142,7 +200,7 @@ class VoiceService : Service(), RecognitionListener {
         else -> null
     }
 
-    // Se llama con resultados parciales y finales: reacciona apenas entiende el comando
+    // Corre en el hilo de grabación: reacciona apenas entiende el comando
     private fun handle(hypothesis: String?, field: String) {
         val text = try {
             JSONObject(hypothesis ?: return).optString(field)
@@ -158,7 +216,7 @@ class VoiceService : Service(), RecognitionListener {
         execute(cmd)
         buzz()
         update("✓ ${cmd.label}")
-        speech?.reset()
+        recognizer?.reset()
     }
 
     private fun execute(cmd: Cmd) {
@@ -208,19 +266,21 @@ class VoiceService : Service(), RecognitionListener {
         nm.notify(NOTIF_ID, buildNotification(text))
     }
 
-    override fun onResult(hypothesis: String?) = handle(hypothesis, "text")
-    override fun onFinalResult(hypothesis: String?) = handle(hypothesis, "text")
-    override fun onPartialResult(hypothesis: String?) = handle(hypothesis, "partial")
-    override fun onError(exception: Exception?) { update("Error: ${exception?.message}") }
-    override fun onTimeout() {}
-
     override fun onDestroy() {
         running = false
+        listening = false
         handler.removeCallbacksAndMessages(null)
-        speech?.stop()
-        speech?.shutdown()
+        try { recorder?.stop() } catch (e: Exception) { }
+        try { recordThread?.join(1500) } catch (e: Exception) { }
+        recorder?.release()
+        echo?.release()
+        noise?.release()
+        recognizer?.close()
         model?.close()
-        speech = null
+        recorder = null
+        echo = null
+        noise = null
+        recognizer = null
         model = null
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
